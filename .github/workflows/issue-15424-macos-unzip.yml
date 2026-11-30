@@ -124,6 +124,72 @@ jobs:
             fi
           done
 
+      - name: Reproduce with @actions/tool-cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$TEST_ROOT/tool-cache"
+          npm install --prefix "$TEST_ROOT/tool-cache" --no-save --no-audit --no-fund @actions/tool-cache@4.0.0
+          cat > "$TEST_ROOT/tool-cache/repro.mjs" <<'JS'
+          import { execSync, spawnSync } from 'node:child_process'
+          import * as tc from '@actions/tool-cache'
+          import { mkdir } from 'node:fs/promises'
+          import path from 'node:path'
+
+          const root = process.env.TEST_ROOT
+          const archive = await tc.downloadTool(
+            'https://github.com/vlang/v/releases/download/0.5.2/v_macos_arm64.zip'
+          )
+          console.log(`tool-cache archive: ${archive}`)
+          console.log(`node: ${process.version}`)
+          const attributes = spawnSync('/usr/bin/xattr', ['-l', archive], {encoding: 'utf8'})
+          console.log(`xattr exit: ${attributes.status}`)
+          console.log(attributes.stdout || '(no extended attributes)')
+          if (attributes.stderr) console.log(attributes.stderr)
+
+          const destination = path.join(root, 'tool-cache-extract')
+          await mkdir(destination, {recursive: true})
+          try {
+            await tc.extractZip(archive, destination)
+            console.log('tool-cache extract: success')
+          } catch (error) {
+            console.log(`tool-cache extract: failed (${error.message})`)
+          }
+
+          const link = path.join(destination, 'v/thirdparty/tcc/lib/libc.dylib')
+          const check = spawnSync('/usr/bin/test', ['-L', link])
+          console.log(`tool-cache symlink created: ${check.status === 0}`)
+
+          const major = Number(execSync('sw_vers -productVersion').toString().split('.')[0])
+          const expectedSuccess = major === 15 || major >= 27
+          if ((check.status === 0) !== expectedSuccess) {
+            throw new Error(`unexpected tool-cache extraction result on macOS ${major}`)
+          }
+          JS
+          cd "$TEST_ROOT/tool-cache"
+          TEST_ROOT="$TEST_ROOT" node repro.mjs
+
+      - name: Test ditto extraction on macOS 26
+        if: runner.os == 'macOS' && startsWith(matrix.runner, 'macos-26')
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$TEST_ROOT/ditto"
+          if /usr/bin/ditto -x -k "$TEST_ROOT/arm64.zip" "$TEST_ROOT/ditto" > "$TEST_ROOT/ditto.log" 2>&1; then
+            status=0
+          else
+            status=$?
+          fi
+          printf 'ditto exit=%s\n' "$status"
+          cat "$TEST_ROOT/ditto.log"
+          link="$TEST_ROOT/ditto/v/thirdparty/tcc/lib/libc.dylib"
+          if [[ -L "$link" ]]; then
+            printf 'ditto link=%s\n' "$(readlink "$link")"
+          else
+            echo 'ditto link=missing'
+          fi
+          [[ "$status" -eq 0 && -L "$link" ]]
+
       - name: Extract trusted ARM archive with bsdtar
         shell: bash
         run: |
