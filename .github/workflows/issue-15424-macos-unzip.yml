@@ -82,6 +82,99 @@ jobs:
             fi
           done
 
+      - name: Probe symlink resolution and quarantine
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$TEST_ROOT/openat-probe.c" <<'C'
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          static void probe(int root, const char *path, int flags, const char *label)
+          {
+              int fd = openat(root, path, flags);
+              if (fd < 0) {
+                  printf("%s: failed errno=%d (%s)\n", label, errno, strerror(errno));
+                  return;
+              }
+              struct stat st;
+              if (fstat(fd, &st) != 0) {
+                  perror("fstat");
+                  close(fd);
+                  _exit(1);
+              }
+              printf("%s: opened type=%s\n", label,
+                  S_ISLNK(st.st_mode) ? "symlink" : S_ISDIR(st.st_mode) ? "directory" : "other");
+              close(fd);
+          }
+
+          int main(int argc, char **argv)
+          {
+              if (argc != 2) return 2;
+              int root = open(argv[1], O_RDONLY | O_DIRECTORY);
+              if (root < 0 || mkdirat(root, "nested", 0700) != 0 ||
+                  symlinkat("/System/DriverKit/usr/lib/libSystem.dylib", root, "nested/absolute") != 0 ||
+                  symlinkat("../../missing", root, "nested/outside") != 0 ||
+                  symlinkat("../missing", root, "nested/inside") != 0 ||
+                  symlinkat("/tmp", root, "nested/outside-dir") != 0) {
+                  perror("setup");
+                  return 1;
+              }
+              probe(root, "nested/absolute", O_RDONLY | O_SYMLINK | O_RESOLVE_BENEATH, "root absolute link");
+              probe(root, "nested/outside", O_RDONLY | O_SYMLINK | O_RESOLVE_BENEATH, "root outside link");
+              probe(root, "nested/inside", O_RDONLY | O_SYMLINK | O_RESOLVE_BENEATH, "root inside link");
+              probe(root, "nested/outside-dir", O_RDONLY | O_DIRECTORY | O_RESOLVE_BENEATH, "root outside traversal");
+              int parent = openat(root, "nested", O_RDONLY | O_DIRECTORY | O_RESOLVE_BENEATH);
+              if (parent < 0) {
+                  perror("open parent");
+                  close(root);
+                  return 1;
+              }
+              probe(parent, "absolute", O_RDONLY | O_SYMLINK, "parent absolute link");
+              probe(parent, "outside", O_RDONLY | O_SYMLINK, "parent outside link");
+              probe(parent, "inside", O_RDONLY | O_SYMLINK, "parent inside link");
+              probe(parent, "outside-dir", O_RDONLY | O_DIRECTORY | O_RESOLVE_BENEATH, "parent outside traversal");
+              close(parent);
+              close(root);
+              return 0;
+          }
+          C
+          clang -Wall -Wextra -Werror "$TEST_ROOT/openat-probe.c" -o "$TEST_ROOT/openat-probe"
+          mkdir "$TEST_ROOT/openat"
+          "$TEST_ROOT/openat-probe" "$TEST_ROOT/openat"
+
+          lipo -archs /usr/bin/unzip
+          otool -tvV /usr/bin/unzip > "$TEST_ROOT/unzip-disassembly.txt"
+          if ! grep -B 35 -A 50 'symbol stub for: _faccessat' "$TEST_ROOT/unzip-disassembly.txt"; then
+            echo 'No faccessat call found in unzip disassembly'
+          fi
+
+          cp "$TEST_ROOT/absolute.zip" "$TEST_ROOT/quarantined.zip"
+          xattr -w com.apple.quarantine '0082;688909f7;Test;' "$TEST_ROOT/quarantined.zip"
+          for name in absolute quarantined; do
+            destination="$TEST_ROOT/quarantine-$name"
+            mkdir "$destination"
+            if /usr/bin/unzip -o "$TEST_ROOT/$name.zip" -d "$destination"; then
+              status=0
+            else
+              status=$?
+            fi
+            printf 'archive=%s unzip_exit=%s link=' "$name" "$status"
+            if [[ -L "$destination/nested/link" ]]; then
+              readlink "$destination/nested/link"
+              xattr -sl "$destination/nested/link"
+            else
+              echo missing
+            fi
+            if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+              exit "$status"
+            fi
+          done
+
       - name: Download and verify V archives
         shell: bash
         run: |
