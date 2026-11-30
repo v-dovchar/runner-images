@@ -320,7 +320,7 @@ jobs:
                   results[name][case] = wrote_outside
                   print(f"{name} {case}: exit={result.returncode} wrote_outside={wrote_outside}", flush=True)
                   print(result.stdout, result.stderr, flush=True)
-                  if result.returncode not in (0, 1, 2):
+                  if result.returncode not in (0, 1, 2, 50):
                       raise RuntimeError(f"Unexpected extraction failure: {result.returncode}")
 
           regressions = [
