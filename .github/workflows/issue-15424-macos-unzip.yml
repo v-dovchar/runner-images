@@ -133,7 +133,7 @@ jobs:
           cat > "$TEST_ROOT/tool-cache/repro.mjs" <<'JS'
           import { execSync, spawnSync } from 'node:child_process'
           import * as tc from '@actions/tool-cache'
-          import { mkdir } from 'node:fs/promises'
+          import { lstat, mkdir, readdir } from 'node:fs/promises'
           import path from 'node:path'
 
           const root = process.env.TEST_ROOT
@@ -142,6 +142,11 @@ jobs:
           )
           console.log(`tool-cache archive: ${archive}`)
           console.log(`node: ${process.version}`)
+          const checksum = spawnSync('/usr/bin/shasum', ['-a', '256', archive], {encoding: 'utf8'})
+          console.log(checksum.stdout)
+          if (checksum.status !== 0 || !checksum.stdout.startsWith('e539a8dc3aeea47267f3cf00c25c4f0a364d8037fb13f5379d2a574a7abac8ee ')) {
+            throw new Error('tool-cache download checksum did not match the V 0.5.2 ARM64 release')
+          }
           const attributes = spawnSync('/usr/bin/xattr', ['-l', archive], {encoding: 'utf8'})
           console.log(`xattr exit: ${attributes.status}`)
           console.log(attributes.stdout || '(no extended attributes)')
@@ -149,20 +154,28 @@ jobs:
 
           const destination = path.join(root, 'tool-cache-extract')
           await mkdir(destination, {recursive: true})
+          let extracted = false
           try {
             await tc.extractZip(archive, destination)
+            extracted = true
             console.log('tool-cache extract: success')
           } catch (error) {
             console.log(`tool-cache extract: failed (${error.message})`)
           }
 
           const link = path.join(destination, 'v/thirdparty/tcc/lib/libc.dylib')
-          const check = spawnSync('/usr/bin/test', ['-L', link])
-          console.log(`tool-cache symlink created: ${check.status === 0}`)
+          let linkCreated = false
+          try {
+            linkCreated = (await lstat(link)).isSymbolicLink()
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error
+          }
+          console.log(`extract root entries: ${(await readdir(destination)).join(', ')}`)
+          console.log(`tool-cache symlink created: ${linkCreated}`)
 
           const major = Number(execSync('sw_vers -productVersion').toString().split('.')[0])
           const expectedSuccess = major === 15 || major >= 27
-          if ((check.status === 0) !== expectedSuccess) {
+          if (extracted !== expectedSuccess) {
             throw new Error(`unexpected tool-cache extraction result on macOS ${major}`)
           }
           JS
@@ -219,7 +232,6 @@ jobs:
           [[ "$("$TEST_ROOT/hello-clang")" == 'issue 15424 other' ]]
 
       - name: Compile and run with TCC
-        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
