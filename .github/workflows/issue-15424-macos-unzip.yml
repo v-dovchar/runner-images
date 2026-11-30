@@ -1,0 +1,162 @@
+name: Investigate macOS unzip symlinks
+
+on:
+  push:
+    branches:
+      - issue-15424-macos-unzip
+
+permissions:
+  contents: read
+
+jobs:
+  investigate:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26, xcode-27]
+
+    steps:
+      - name: Record environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          /usr/bin/unzip -v | sed -n '1,12p'
+          /usr/bin/bsdtar --version
+          root="$(mktemp -d "$RUNNER_TEMP/issue-15424.XXXXXX")"
+          echo "TEST_ROOT=$root" >> "$GITHUB_ENV"
+
+      - name: Compare symlink extraction
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$TEST_ROOT" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          root = sys.argv[1]
+          cases = {
+              "local": "missing",
+              "within": "../missing",
+              "outside": "../../missing",
+              "absolute": "/tmp/issue-15424-missing",
+              "driverkit": "/System/DriverKit/usr/lib/libSystem.dylib",
+          }
+          for name, target in cases.items():
+              info = zipfile.ZipInfo("nested/link")
+              info.create_system = 3
+              info.external_attr = 0o120777 << 16
+              with zipfile.ZipFile(os.path.join(root, f"{name}.zip"), "w") as archive:
+                  archive.writestr(info, target)
+          PY
+
+          mkdir -p "$TEST_ROOT/manual"
+          ln -s /System/DriverKit/usr/lib/libSystem.dylib "$TEST_ROOT/manual/link"
+          printf 'manual symlink: %s\n' "$(readlink "$TEST_ROOT/manual/link")"
+
+          for name in local within outside absolute driverkit; do
+            destination="$TEST_ROOT/case-$name"
+            mkdir -p "$destination"
+            if /usr/bin/unzip -o "$TEST_ROOT/$name.zip" -d "$destination"; then
+              status=0
+            else
+              status=$?
+            fi
+            printf 'case=%s exit=%s ' "$name" "$status"
+            if [[ -L "$destination/nested/link" ]]; then
+              printf 'link=%s\n' "$(readlink "$destination/nested/link")"
+            else
+              printf 'link=missing\n'
+              if [[ "$status" -eq 0 ]]; then
+                echo "unzip reported success without creating the symlink" >&2
+                exit 1
+              fi
+            fi
+            if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+              exit "$status"
+            fi
+          done
+
+      - name: Download and verify V archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://github.com/vlang/v/releases/download/0.5.2
+          curl --fail --location --retry 3 "$base/v_macos_arm64.zip" -o "$TEST_ROOT/arm64.zip"
+          curl --fail --location --retry 3 "$base/v_macos_x86_64.zip" -o "$TEST_ROOT/x64.zip"
+          printf '%s  %s\n' \
+            e539a8dc3aeea47267f3cf00c25c4f0a364d8037fb13f5379d2a574a7abac8ee "$TEST_ROOT/arm64.zip" \
+            de19ef02874aec502f091b75e504e4836da38f627ddf7f7f9ecf6e8cf262f9d0 "$TEST_ROOT/x64.zip" \
+            | shasum -a 256 -c
+
+      - name: Compare system unzip on both V archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          for arch in arm64 x64; do
+            destination="$TEST_ROOT/unzip-$arch"
+            mkdir -p "$destination"
+            if /usr/bin/unzip -o "$TEST_ROOT/$arch.zip" -d "$destination" > "$TEST_ROOT/unzip-$arch.log" 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
+            printf 'archive=%s unzip_exit=%s\n' "$arch" "$status"
+            grep -n -C 2 'symlink error' "$TEST_ROOT/unzip-$arch.log" || true
+            link="$destination/v/thirdparty/tcc/lib/libc.dylib"
+            if [[ -L "$link" ]]; then
+              printf 'link=%s\n' "$(readlink "$link")"
+            else
+              echo 'link=missing'
+              if [[ "$status" -eq 0 ]]; then
+                echo "unzip reported success without creating libc.dylib" >&2
+                exit 1
+              fi
+            fi
+            if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then
+              tail -n 30 "$TEST_ROOT/unzip-$arch.log"
+              exit "$status"
+            fi
+          done
+
+      - name: Extract trusted ARM archive with bsdtar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$TEST_ROOT/bsdtar"
+          /usr/bin/bsdtar -xf "$TEST_ROOT/arm64.zip" -C "$TEST_ROOT/bsdtar"
+          link="$TEST_ROOT/bsdtar/v/thirdparty/tcc/lib/libc.dylib"
+          [[ -L "$link" ]]
+          [[ "$(readlink "$link")" == /System/DriverKit/usr/lib/libSystem.dylib ]]
+          [[ -x "$TEST_ROOT/bsdtar/v/v" ]]
+          "$TEST_ROOT/bsdtar/v/v" -version
+          printf '%s\n' \
+            'fn main() {' \
+            '    $if tinyc {' \
+            "        println('issue 15424 tcc')" \
+            '    } $else {' \
+            "        println('issue 15424 other')" \
+            '    }' \
+            '}' > "$TEST_ROOT/hello.v"
+
+      - name: Compile and run with clang
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$TEST_ROOT/bsdtar/v"
+          ./v -cc clang -o "$TEST_ROOT/hello-clang" "$TEST_ROOT/hello.v"
+          [[ "$("$TEST_ROOT/hello-clang")" == 'issue 15424 other' ]]
+
+      - name: Compile and run with TCC
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$TEST_ROOT/bsdtar/v"
+          ./v -cc tcc -o "$TEST_ROOT/hello-tcc" "$TEST_ROOT/hello.v"
+          [[ "$("$TEST_ROOT/hello-tcc")" == 'issue 15424 tcc' ]]
