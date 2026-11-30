@@ -202,6 +202,21 @@ jobs:
             echo 'ditto link=missing'
           fi
           [[ "$status" -eq 0 && -L "$link" ]]
+          [[ -x "$TEST_ROOT/ditto/v/v" ]]
+          "$TEST_ROOT/ditto/v/v" -version
+          printf '%s\n' \
+            'fn main() {' \
+            '    $if tinyc {' \
+            "        println('issue 15424 tcc')" \
+            '    } $else {' \
+            "        println('issue 15424 other')" \
+            '    }' \
+            '}' > "$TEST_ROOT/hello-ditto.v"
+          cd "$TEST_ROOT/ditto/v"
+          ./v -cc clang -o "$TEST_ROOT/hello-ditto-clang" "$TEST_ROOT/hello-ditto.v"
+          [[ "$("$TEST_ROOT/hello-ditto-clang")" == 'issue 15424 other' ]]
+          ./v -cc tcc -o "$TEST_ROOT/hello-ditto-tcc" "$TEST_ROOT/hello-ditto.v"
+          [[ "$("$TEST_ROOT/hello-ditto-tcc")" == 'issue 15424 tcc' ]]
 
       - name: Extract trusted ARM archive with bsdtar
         shell: bash
