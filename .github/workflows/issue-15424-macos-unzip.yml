@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-26, xcode-27]
+        runner: [macos-26]
 
     steps:
       - name: Record environment
@@ -131,7 +131,7 @@ jobs:
           mkdir -p "$TEST_ROOT/tool-cache"
           npm install --prefix "$TEST_ROOT/tool-cache" --no-save --no-audit --no-fund @actions/tool-cache@4.0.0
           cat > "$TEST_ROOT/tool-cache/repro.mjs" <<'JS'
-          import { execSync, spawnSync } from 'node:child_process'
+          import { spawnSync } from 'node:child_process'
           import * as tc from '@actions/tool-cache'
           import { lstat, mkdir, readdir } from 'node:fs/promises'
           import path from 'node:path'
@@ -152,14 +152,17 @@ jobs:
           console.log(attributes.stdout || '(no extended attributes)')
           if (attributes.stderr) console.log(attributes.stderr)
 
-          const destination = path.join(root, 'tool-cache-extract')
+          const candidate = process.env.TEST_HOMEBREW_UNZIP === '1'
+          const destination = path.join(root, candidate ? 'homebrew-extract' : 'tool-cache-extract')
           await mkdir(destination, {recursive: true})
           let extracted = false
+          let failure
           try {
             await tc.extractZip(archive, destination)
             extracted = true
             console.log('tool-cache extract: success')
           } catch (error) {
+            failure = error
             console.log(`tool-cache extract: failed (${error.message})`)
           }
 
@@ -173,10 +176,12 @@ jobs:
           console.log(`extract root entries: ${(await readdir(destination)).join(', ')}`)
           console.log(`tool-cache symlink created: ${linkCreated}`)
 
-          const major = Number(execSync('sw_vers -productVersion').toString().split('.')[0])
-          const expectedSuccess = major === 15 || major >= 27
-          if (extracted !== expectedSuccess) {
-            throw new Error(`unexpected tool-cache extraction result on macOS ${major}`)
+          if (candidate) {
+            if (!extracted || !linkCreated) {
+              throw new Error('Homebrew unzip did not successfully extract the V release', {cause: failure})
+            }
+          } else if (extracted || linkCreated || !failure?.message.includes('failed with exit code 2')) {
+            throw new Error('system unzip did not reproduce the expected symlink failure', {cause: failure})
           }
           JS
           cd "$TEST_ROOT/tool-cache"
@@ -253,3 +258,75 @@ jobs:
           cd "$TEST_ROOT/bsdtar/v"
           ./v -cc tcc -o "$TEST_ROOT/hello-tcc" "$TEST_ROOT/hello.v"
           [[ "$("$TEST_ROOT/hello-tcc")" == 'issue 15424 tcc' ]]
+
+      - name: Test Homebrew unzip candidate without changing the system binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! brew list --versions unzip; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install unzip
+          fi
+          candidate_bin="$(brew --prefix unzip)/bin"
+          "$candidate_bin/unzip" -v
+          export PATH="$candidate_bin:$PATH"
+          command -v unzip
+          TEST_HOMEBREW_UNZIP=1 node "$TEST_ROOT/tool-cache/repro.mjs"
+          cd "$TEST_ROOT/homebrew-extract/v"
+          ./v -cc clang -o "$TEST_ROOT/hello-homebrew-clang" "$TEST_ROOT/hello.v"
+          [[ "$("$TEST_ROOT/hello-homebrew-clang")" == 'issue 15424 other' ]]
+          ./v -cc tcc -o "$TEST_ROOT/hello-homebrew-tcc" "$TEST_ROOT/hello.v"
+          [[ "$("$TEST_ROOT/hello-homebrew-tcc")" == 'issue 15424 tcc' ]]
+
+      - name: Compare extraction path handling
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$TEST_ROOT" "$(brew --prefix unzip)/bin/unzip" <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import zipfile
+
+          root = Path(sys.argv[1]) / "path-handling"
+          extractors = {"system": "/usr/bin/unzip", "homebrew": sys.argv[2]}
+          results = {}
+          for name, executable in extractors.items():
+              results[name] = {}
+              for case in ("parent-entry", "existing-directory-link", "archived-directory-link"):
+                  directory = root / name / case
+                  destination = directory / "destination"
+                  outside = directory / "outside"
+                  destination.mkdir(parents=True)
+                  outside.mkdir()
+                  archive_path = directory / "test.zip"
+                  with zipfile.ZipFile(archive_path, "w") as archive:
+                      if case == "parent-entry":
+                          archive.writestr("../outside/marker.txt", "issue-15424")
+                      else:
+                          if case == "existing-directory-link":
+                              os.symlink("../outside", destination / "link")
+                          else:
+                              link = zipfile.ZipInfo("link")
+                              link.create_system = 3
+                              link.external_attr = 0o120777 << 16
+                              archive.writestr(link, "../outside")
+                          archive.writestr("link/marker.txt", "issue-15424")
+                  result = subprocess.run(
+                      [executable, "-o", str(archive_path), "-d", str(destination)],
+                      text=True, capture_output=True, check=False,
+                  )
+                  wrote_outside = (outside / "marker.txt").exists()
+                  results[name][case] = wrote_outside
+                  print(f"{name} {case}: exit={result.returncode} wrote_outside={wrote_outside}", flush=True)
+                  print(result.stdout, result.stderr, flush=True)
+                  if result.returncode not in (0, 1, 2):
+                      raise RuntimeError(f"Unexpected extraction failure: {result.returncode}")
+
+          regressions = [
+              case for case in results["system"]
+              if results["homebrew"][case] and not results["system"][case]
+          ]
+          if regressions:
+              raise RuntimeError(f"Homebrew unzip is not an acceptable default: weaker path handling for {regressions}")
+          PY
